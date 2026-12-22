@@ -1,0 +1,171 @@
+
+name: Sonali Gateway CI/CD
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - '**'
+      - '.github/workflows/gateway-ci-cd.yml'
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sonali-gateway-deployment
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: tutulchakma/sonali-gateway
+  DEPLOYMENT_NAME: sonali-gateway
+  CONTAINER_NAME: sonali-gateway
+  NAMESPACE: sonali
+  KUBE_CONTEXT: kind-sonali-cluster
+
+jobs:
+
+  # ==========================================
+  # JOB 1: BUILD AND PUSH DOCKER IMAGE
+  # ==========================================
+
+  build-and-push:
+    name: Build and Push Gateway Image
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore dependencies
+        run: dotnet restore Sonali.Gateway.csproj
+
+      - name: Build Gateway
+        run: >
+          dotnet build Sonali.Gateway.csproj
+          --configuration Release
+          --no-restore
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and Push Docker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: |
+            tutulchakma/sonali-gateway:1.0
+            tutulchakma/sonali-gateway:sha-${{ github.sha }}
+
+  # ==========================================
+  # JOB 2: DEPLOY TO EXISTING KIND CLUSTER
+  # ==========================================
+
+  deploy:
+    name: Deploy Gateway to Kind
+    needs: build-and-push
+
+    runs-on:
+      - self-hosted
+      - Windows
+      - X64
+      - sonali-gateway
+
+    steps:
+
+      - name: Verify Kubernetes context
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $Context = kubectl config current-context
+
+          Write-Host "Current context: $Context"
+
+          if ($Context -ne "kind-sonali-cluster") {
+              throw "Incorrect Kubernetes context!"
+          }
+
+          kubectl --context kind-sonali-cluster get nodes
+
+      - name: Verify existing Gateway deployment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          kubectl --context kind-sonali-cluster `
+            get deployment sonali-gateway -n sonali
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Gateway deployment not found!"
+          }
+
+      - name: Deploy SHA-tagged image
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $Image = "${{ env.IMAGE_NAME }}:sha-${{ github.sha }}"
+
+          Write-Host "Deploying image: $Image"
+
+          kubectl --context kind-sonali-cluster `
+            set image deployment/sonali-gateway `
+            sonali-gateway=$Image `
+            -n sonali
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Failed to update Gateway image!"
+          }
+
+      - name: Verify Gateway rollout
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          kubectl --context kind-sonali-cluster `
+            rollout status deployment/sonali-gateway `
+            -n sonali `
+            --timeout=240s
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Gateway rollout failed!"
+          }
+
+      - name: Verify final deployment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          Write-Host "`n========== GATEWAY DEPLOYMENT =========="
+
+          kubectl --context kind-sonali-cluster `
+            get deployment sonali-gateway -n sonali -o wide
+
+          Write-Host "`n========== GATEWAY PODS =========="
+
+          kubectl --context kind-sonali-cluster `
+            get pods -n sonali -l app=sonali-gateway -o wide
+
+          Write-Host "`n========== DEPLOYED IMAGE =========="
+
+          kubectl --context kind-sonali-cluster `
+            get deployment sonali-gateway -n sonali `
+            -o jsonpath='{.spec.template.spec.containers[0].image}'
+
+          Write-Host "`nGateway CI/CD deployment completed successfully!"
